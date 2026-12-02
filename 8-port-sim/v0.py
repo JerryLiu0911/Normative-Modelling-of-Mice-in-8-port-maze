@@ -7,17 +7,18 @@ import numpy as np
 # ---- Recording format (structure of arrays; JAX-friendly) ----
 KIND_POKE, KIND_STOP, KIND_CAP = 0, 1, 2 # Default kinds of records. POKE = 0, STOP = 1, CAP = 2. These are used to indicate the type of record in the simulation data.
 FIELDS = {"port": np.int32, "kind": np.int32, "trial": np.int32,
-          "t": np.float32, "conf": np.float32, "water": np.bool_}
+          "t": np.float32, "conf": np.float32, "water": np.bool_, "V": np.float32, "W": np.float32} # The fields of the simulation data. Each field is a numpy array of the specified type.
 
 # To output with JAX, needs fixed size recordings. However, since the number of pokes between sessions is variable,
 # The pad_session function allows us to adds invalid steps using the 'valid' field, padding the session to a fixed length.
 def pad_session(cols, max_steps):
     """Pad every column to length max_steps; 'valid' marks real records."""
     n = len(cols["kind"])
+    assert n <= max_steps
     out = {}
     for k, dt in FIELDS.items():
         fill = -1 if k in ("port", "kind", "trial") else 0
-        arr = np.full(max_steps, fill, dtype=dt)
+        arr = np.full((max_steps, *cols[k].shape[1:]), fill, dtype=dt)
         arr[:n] = cols[k][:max_steps]
         out[k] = arr
     out["valid"] = np.arange(max_steps) < n
@@ -130,6 +131,8 @@ class agent:
         self._lambda = params['lambda']  # Arbitrary value for lambda
         self._alpha = params['alpha']  # Arbitrary value for alpha
         self._poke_interval = params['poke_interval']  # Arbitrary value for poke_interval
+        self._poke_energy = params['poke_energy']  # Arbitrary value for poke_energy
+
 
         self.env = params['env']  # Environment parameters, including number of ports and radius
         self.num_ports = self.env['num_ports']
@@ -171,10 +174,9 @@ class agent:
             current_position: The current position of the agent.
             rng: The random number generator.
         Returns:
-            The chosen port and its confidence."""
+            The chosen port and its confidence, as well as the decisions used to make it : the objective function V_n and the terminal probability W_n."""
 
         normalized_terminal = self.terminal(beliefs, current_trial)
-        normalized_terminal /= normalized_terminal.sum()  # Normalize the terminal distribution
 
         distance = np.array([self.distance(port, current_position) for port in range(self.num_ports)])  # Compute the distance to each port
 
@@ -184,14 +186,14 @@ class agent:
         time_cost = eta - self._trial_time_max 
         time_term = self._q2*sigmoid(self._beta2 * time_cost)  # Compute the time cost term for each port
 
-        V_n = normalized_terminal*(1 - time_term) - self._lambda * distance # Compute the value function for each port and the "no poke" option
+        V_n = normalized_terminal*(1 - time_term) - self._lambda * (distance+self._poke_energy) # Compute the value function for each port and the "no poke" option
 
         port = rng.choice(self.num_ports+1, p=softmax(np.append(V_n, 0), self._beta))  # Choose the port with softmax policy, V_n(port=8)=0=STOP
         
         # Get the confidence of the chosen port
         confidence = self.marginal(beliefs)[port] if port < self.num_ports else None
         
-        return port,confidence
+        return port, confidence, V_n, normalized_terminal
         
     def update(self, belief_states, port, current_trial):
         """Updates the belief states based on the observed outcome.
@@ -276,36 +278,38 @@ class simulation:
         self.min_trials = self.environment._min_trials
         
         rec = {k: [] for k in FIELDS} # Initialize the record dictionary to store simulation data
-        def record(kind, port, trial, t, conf, water):
+        def record(kind, port, trial, t, conf, water, V_n, W_n):
             rec["kind"].append(kind)
             rec["port"].append(-1 if port is None else int(port))
             rec["trial"].append(trial)
             rec["t"].append(t)
             rec["conf"].append(0.0 if conf is None else float(conf))   # 0.0 = not applicable; use 'kind'
             rec["water"].append(bool(water))
+            rec["V"].append(np.append(V_n, 0))
+            rec["W"].append(W_n)
 
         STOP_port = self.agent.num_ports # port 8 is the "stop" option, which is not a real port, but is used to indicate that the agent has decided to stop poking and end the trial. 
         current_trial, t_in_trial, w_t = 0, 0.0, False
         trigger_zone = self.environment.generate_start_position(self.rng)
-        last_port, last_conf = None, None
+        last_port = None
         
         def new_trial():
-            nonlocal current_trial, t_in_trial, trigger_zone, last_port, last_conf
+            nonlocal current_trial, t_in_trial, trigger_zone, last_port
             current_trial += 1
             t_in_trial = 0.0
             trigger_zone = self.environment.generate_start_position(self.rng)
-            last_port, last_conf = None, None
+            last_port = None
 
         """Run the simulation. Currently returns a list of tuples (poke, trial) """
         while not w_t :
 
             current_position = last_port if last_port is not None else trigger_zone   # xy start or last port index
             
-            port_to_poke, confidence = self.agent.policy(self.belief_states.get_state(), t_in_trial, current_trial, current_position, self.rng) #Port and confidence for p_t given current state of beliefs b_{t-1}
+            port_to_poke, confidence, V_n, W_n = self.agent.policy(self.belief_states.get_state(), t_in_trial, current_trial, current_position, self.rng) #Port and confidence for p_t given current state of beliefs b_{t-1}
             # Consider the starting position as a parameter to the policy
         
             if port_to_poke==STOP_port:  # If the agent decides to stop, we increment the trial and reset the time in trial
-                record(KIND_STOP, None, current_trial, t_in_trial, None, False)
+                record(KIND_STOP, None, current_trial, t_in_trial, None, False, V_n, W_n)  # proposed port, not poked
                 new_trial()
                 if current_trial >= self.environment.max_trials:
                     break
@@ -314,21 +318,23 @@ class simulation:
             t_sum = self.environment.timestamp(port_to_poke, current_position , t_in_trial, self.rng) 
 
             if t_sum >= self.environment.trial_time_max:                   # hard 4 s cap (environment)
-                record(KIND_CAP, port_to_poke, current_trial, t_sum, None, False)  # proposed port, not poked
+                record(KIND_CAP, port_to_poke, current_trial, t_sum, None, False, V_n, W_n)  # proposed port, not poked
                 new_trial()
                 if current_trial >= self.environment.max_trials:
                     break
                 continue
  
             w_t = self.environment.respondToPoke(port_to_poke, current_trial)
-            record(KIND_POKE, port_to_poke, current_trial, t_sum, confidence, w_t)
+            record(KIND_POKE, port_to_poke, current_trial, t_sum, confidence, w_t, V_n, W_n)
             if w_t:
                 break
 
             self.belief_states.update(self.agent.update(self.belief_states.get_state(), port_to_poke, current_trial))
-            last_port, last_conf, t_in_trial = port_to_poke, confidence, t_sum
+            last_port, t_in_trial = port_to_poke, t_sum
  
-        self.sim_data = {k: np.asarray(v, dtype=FIELDS[k]) for k, v in rec.items()}
+        self.sim_data = {k: np.asarray(v, dtype=FIELDS[k]) for k, v in rec.items() if k not in ("V", "W")}  # Convert the record dictionary to a numpy array for each field, except for V and W which are handled separately
+        self.sim_data["V"] = np.asarray(rec["V"], dtype=np.float32).reshape(-1, self.params_env['num_ports']+1)  # +1 for the STOP option
+        self.sim_data["W"] = np.asarray(rec["W"], dtype=np.float32).reshape(-1, self.params_env['num_ports'])  # W has the same shape as the number of ports
         self.sim_data["valid"] = np.ones(len(rec["kind"]), dtype=bool)           
         print("Simulation completed. Total trials: ", current_trial)
         return self.sim_data
