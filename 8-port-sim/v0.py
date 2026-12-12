@@ -86,7 +86,7 @@ class environment:
         return current_trial >= self._min_trials and port == 0  # Assuming port 0 is the correct port
         
     def distance(self, target_port, prev_port, rng):
-        if type(prev_port) is np.ndarray:  # If prev_port is a position vector, compute the distance in Euclidean space
+        if type(prev_port) is np.ndarray:  # If prev_port is a position vector (i.e. if this is the beginning trial position), compute the distance in Euclidean space
             target_loc = (self.radius * np.cos(target_port *2* np.pi / self.num_ports), self.radius * np.sin(target_port * np.pi * 2 / self.num_ports))
             return np.linalg.norm(np.array(target_loc-prev_port))
         """Computes the distance between two ports in the 8-port model."""
@@ -128,7 +128,8 @@ class agent:
         self._beta2 = params['beta2'] # Strngth of time_gate firing
 
         self._beta = params['beta']  # Arbitrary value for beta
-        self._lambda = params['lambda']  # Arbitrary value for lambda
+        self._lambda_r = params['lambda_r']  # Arbitrary value for clockwise(right)
+        self._lambda_l = params['lambda_l']  # Arbitrary value for counter-clockwise(left)
         self._alpha = params['alpha']  # Arbitrary value for alpha
         self._poke_interval = params['poke_interval']  # Arbitrary value for poke_interval
         self._poke_energy = params['poke_energy']  # Arbitrary value for poke_energy
@@ -157,13 +158,15 @@ class agent:
         mask = np.arange(belief_states.shape[1]) <= current_trial 
         return (belief_states * mask).sum(axis=1)
 
-    def distance(self, target_port, prev_port):
-        """The agent's perception/prediction of the distance between two ports"""
+    def signed_distance(self, target_port, prev_port):
+        """The agent's perception/prediction of the distance between two ports. Signed for + clockwise, - counter-clockwise."""
         if type(prev_port) is np.ndarray:  # If prev_port is a position vector, compute the distance in Euclidean space
             target_loc = (self.radius * np.cos(target_port *2* np.pi / self.num_ports), self.radius * np.sin(target_port * np.pi * 2 / self.num_ports))
             return np.linalg.norm(np.array(target_loc-prev_port))
-        """Computes the distance between two ports in the 8-port model."""
-        return min(abs(prev_port - target_port), self.num_ports - abs(prev_port - target_port))*(2 * np.pi / self.num_ports)*self.radius  # Each port is pi/4 radians apart
+        """Computes the signed distance between two ports in the 8-port model."""
+        distance = min(abs(prev_port - target_port), self.num_ports - abs(prev_port - target_port))
+        direction = 1 if (prev_port + distance) % self.num_ports == target_port else -1 # if min distance is not the clockwise one (target-prev), then counter-clockwise. Defaults to clockwise for antipodal.
+        return direction * distance *(2 * np.pi / self.num_ports)*self.radius  # Each port is pi/4 radians apart
 
 
     def policy(self, beliefs, current_time, current_trial, current_position, rng):
@@ -178,15 +181,19 @@ class agent:
 
         normalized_terminal = self.terminal(beliefs, current_trial)
 
-        distance = np.array([self.distance(port, current_position) for port in range(self.num_ports)])  # Compute the distance to each port
-
+        signed_distance = np.array([self.signed_distance(port, current_position) for port in range(self.num_ports)])  # Compute the distance to each port
+        if current_position is np.ndarray:  # If the current position is None, we assume the agent is at the center of the arena, and the distance to each port is equal to the radius of the arena.
+            distance_term = signed_distance*(self._lambda_r+self._lambda_l)/2
+          # Compute the distance to each port
+        else: 
+            distance_term = np.array([min(self._lambda_r, self._lambda_l) * signed_distance[port] if np.isclose(abs(signed_distance[port]), np.pi * self.radius) else self._lambda_l * signed_distance[port] if signed_distance[port] < 0 else -self._lambda_l*signed_distance[port] for port in range(self.num_ports)])  # Compute the distance term for each port
         # Mechanism 2 inspired time cost:
         # Compute the time cost for each port
-        eta = np.array([current_time + self._poke_interval + self._alpha*distance[port] for port in range(self.num_ports)])  # Compute the time cost for each port
+        eta = np.array([current_time + self._poke_interval + self._alpha*signed_distance[port] for port in range(self.num_ports)])  # Compute the time cost for each port
         time_cost = eta - self._trial_time_max 
         time_term = self._q2*sigmoid(self._beta2 * time_cost)  # Compute the time cost term for each port
 
-        V_n = normalized_terminal*(1 - time_term) - self._lambda * (distance+self._poke_energy) # Compute the value function for each port and the "no poke" option
+        V_n = normalized_terminal*(1 - time_term) - distance_term - self._poke_energy # Compute the value function for each port and the "no poke" option
 
         port = rng.choice(self.num_ports+1, p=softmax(np.append(V_n, 0), self._beta))  # Choose the port with softmax policy, V_n(port=8)=0=STOP
         
